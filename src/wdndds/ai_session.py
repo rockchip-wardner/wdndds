@@ -58,6 +58,7 @@ import numpy as np
 
 from wdnai.attachment import (
     Attachment, AudioAttachment, ImageAttachment, TextAttachment,
+    VideoAttachment,
 )
 from wdnai.session import LLMSession
 
@@ -83,6 +84,8 @@ _SHM_DIR = "/dev/shm"
 _FRAME_SHM_PREFIX = "wdndds_ai_frame_"
 _AUDIO_SHM_PREFIX = "wdndds_ai_audio_"
 _REPLY_SHM_PREFIX = "wdndds_ai_reply_"
+#: 视频帧序列（数字人产物）的 side-file 前缀。
+_VIDEO_SHM_PREFIX = "wdndds_ai_video_"
 
 # cshim enforces max_serialized_type_size = 1 MiB per message and the
 # limit is not reachable from Python, so long replies travel via /dev/shm
@@ -106,7 +109,8 @@ _HARD_RETRIES = 1      # destroy + recreate the requester, then retry
 # hanging the caller.
 _STREAM_END_TIMEOUT_S = 2.0
 
-_SHM_PREFIXES = (_FRAME_SHM_PREFIX, _AUDIO_SHM_PREFIX, _REPLY_SHM_PREFIX)
+_SHM_PREFIXES = (_FRAME_SHM_PREFIX, _AUDIO_SHM_PREFIX, _REPLY_SHM_PREFIX,
+                 _VIDEO_SHM_PREFIX)
 
 
 # --------------------------------------------------------------------------- #
@@ -339,6 +343,53 @@ def decode_attachments(entries: Any) -> List[Attachment]:
     return out
 
 
+# --------------------------------------------------------------------------- #
+# 视频帧序列（数字人产物）的打包
+# --------------------------------------------------------------------------- #
+def _pack_video_frames(frames: List[bytes]) -> bytes:
+    """把若干段 JPEG 打成**一个** blob。
+
+    格式（小端）::
+
+        [4 字节 帧数]
+        [4 字节 第 0 帧长度][第 0 帧字节]
+        [4 字节 第 1 帧长度][第 1 帧字节]
+        ...
+
+    为什么不是裸拼接：帧与帧之间必须有边界，否则调用方无法切开。
+    为什么用 JPEG 而不是原始像素：一段 5.5 秒 / 30fps 的 1024×1408 视频
+    是 171 帧 × 4.3 MB ≈ **740 MB** 原始像素；JPEG 编码后约 **8 MB**。
+    """
+    import struct  # noqa: PLC0415 —— 局部 import：本模块顶部不引 struct
+
+    out = bytearray(struct.pack("<I", len(frames)))
+    for f in frames:
+        out += struct.pack("<I", len(f))
+        out += f
+    return bytes(out)
+
+
+def _unpack_video_frames(blob: bytes) -> List[bytes]:
+    """``_pack_video_frames`` 的逆。"""
+    import struct  # noqa: PLC0415
+
+    if len(blob) < 4:
+        return []
+    n = struct.unpack_from("<I", blob, 0)[0]
+    out: List[bytes] = []
+    off = 4
+    for _ in range(n):
+        if off + 4 > len(blob):
+            break
+        ln = struct.unpack_from("<I", blob, off)[0]
+        off += 4
+        if off + ln > len(blob):
+            break
+        out.append(blob[off:off + ln])
+        off += ln
+    return out
+
+
 def encode_attachments_out(att_out: Any) -> List[Dict[str, Any]]:
     """Encode ``attachments_out`` (TTS audio, generated images …) for the reply.
 
@@ -380,6 +431,27 @@ def encode_attachments_out(att_out: Any) -> List[Dict[str, Any]]:
             # 任何「产物型」附件都必须在这里显式列出。
             out.append({"text": item.text or ""})
             continue
+        if isinstance(item, VideoAttachment):
+            # 数字人的产物：一整段帧序列（每帧一段 JPEG）。
+            #
+            # 走 ``/dev/shm`` side-file（与图像同一条路）—— worker 与调用方
+            # 同一台机器时可以零拷贝地拿走整段视频；跨机时调用方拿到的路径
+            # 打不开，会降级成空附件（见 decode 侧的处理）。
+            blob = _pack_video_frames(list(item.frames))
+            # ⚠️ ``_write_shm`` 返回的是**路径字符串**，不是 descriptor ——
+            # 把它当 dict 用会炸成「'str' object does not support item
+            # assignment」，而且这个异常发生在 reply 组装阶段，调用方拿到
+            # 的是一个没有堆栈的 transport error（很难定位）。
+            entry = {
+                "data_path": _write_shm(blob, _VIDEO_SHM_PREFIX),
+                "kind": "video",
+                "fps": float(getattr(item, "fps", 0.0) or 0.0),
+                "width": int(getattr(item, "width", 0) or 0),
+                "height": int(getattr(item, "height", 0) or 0),
+                "n_frames": len(item.frames),
+            }
+            out.append(entry)
+            continue
         data = getattr(item, "data", None)
         if data is None:
             continue
@@ -399,6 +471,22 @@ def decode_attachments_out(entries: Any) -> List[Attachment]:
         if entry.get("text") is not None:
             # 文本附件（决策模型的概率明细）—— encode 侧的对称分支
             out.append(TextAttachment(entry["text"]))
+            continue
+        if entry.get("data_path") and entry.get("kind") == "video":
+            raw = _read_shm_bytes(entry["data_path"])
+            if raw is None:
+                # 跨机降级：side-file 路径在对方机器上打不开。
+                _LOG.warning("video side-file unreadable: %s", entry["data_path"])
+                continue
+            frames = _unpack_video_frames(raw)
+            if not frames:
+                continue
+            out.append(VideoAttachment(
+                frames,
+                fps=float(entry.get("fps", 0.0) or 0.0),
+                width=int(entry.get("width", 0) or 0),
+                height=int(entry.get("height", 0) or 0),
+            ))
             continue
         if entry.get("data_path"):
             raw = _read_shm_bytes(entry["data_path"])
@@ -778,7 +866,13 @@ class LLMRPCSession(LLMSession):
         try:
             # Warm the discovery path so the retry doesn't re-hit the same
             # race that wedged us.
-            self._client.call({"action": _ACTION_INFO}, timeout_ms=self._timeout_ms)
+            #
+            # ⚠️ **必须带 "op"** —— ``{"action":"info"}`` 这种裸包在 worker
+            # 侧会被当成 ``respond``（``op = payload.get("op") or "respond"``）
+            # ⇒ 数字人这种「没有 run()」的后端会炸成
+            # 「AttributeError: 'AvatarBackend' object has no attribute 'run'」。
+            self._client.call({"action": _ACTION_INFO, "op": "info"},
+                              timeout_ms=self._timeout_ms)
         except Exception as exc:  # noqa: BLE001
             _LOG.debug("rpc[%s]: post-recreate warmup raised %s",
                        self.service_name, exc)
@@ -819,6 +913,7 @@ class LLMRPCSession(LLMSession):
         payload: Optional[Dict[str, Any]] = None,
         *,
         timeout_ms: Optional[int] = None,
+        idempotent: bool = True,
     ) -> Dict[str, Any]:
         """Invoke a worker-side ``extra_ops`` handler and return its reply.
 
@@ -829,13 +924,31 @@ class LLMRPCSession(LLMSession):
         else. The action field is always ``"info"`` — the cshim coerces
         unknown actions anyway, and the real discriminator travels in the
         body.
+
+        ``idempotent``
+            ``False`` ⇒ **只发一次**，不重试。
+
+            ⚠️ 请求里带 **side-file 附件**（音频 / 帧）的动词**不是幂等
+            的**：worker 读完 side-file 就把它 unlink 掉（见
+            ``decode_attachments``），重试时那个文件已经不在了 ⇒ 第二次
+            拿到的是「没有附件」的请求，症状是 worker 侧一句莫名其妙的
+            「'XxxBackend' object has no attribute 'run'」，而不是一个
+            干净的 timeout。
         """
         body: Dict[str, Any] = {
             "action": _ACTION_INFO, "op": op, "v": WIRE_VERSION,
         }
         body.update(payload or {})
-        reply = self._call_resilient(
-            body, timeout_ms if timeout_ms is not None else self._timeout_ms)
+        # ⚠️ **超时预算**：默认走 ``_timeout_ms``（控制面，15 s）。推理类动词
+        # 必须显式给 ``_infer_timeout_ms``（manifest 的 ``infer_timeout_s``
+        # + 余量）—— 数字人一次渲染要几十秒，用控制面预算会**必然超时**。
+        budget = timeout_ms
+        if budget is None:
+            budget = self._timeout_ms
+        if idempotent:
+            reply = self._call_resilient(body, budget)
+        else:
+            reply = self._call_once(body, budget)
         if not reply.get("ok"):
             raise RuntimeError(
                 f"LLMRPCSession[{self.service_name}] {op} transport error: "
@@ -846,6 +959,89 @@ class LLMRPCSession(LLMSession):
                 f"LLMRPCSession[{self.service_name}] {op} worker error: "
                 f"{data.get('error', 'unknown')}")
         return data
+
+    def render_avatar(
+        self,
+        audio: bytes,
+        *,
+        avatar_id: str,
+        fps: int = 30,
+        stride: int = 1,
+        sample_rate: int = 16000,
+        n_channels: int = 1,
+        sample_width: int = 2,
+        out_dir: Optional[str] = None,
+        frame_offset: int = 0,
+        tail_pad: bool = True,
+        timeout_ms: Optional[int] = None,
+    ):
+        """数字人：音频 → 逐帧视频。
+
+        返回 ``(summary_dict, VideoAttachment)`` —— ``summary`` 是 worker
+        回报的 JSON 摘要（帧数 / 帧率 / 各段耗时），附件里是整段帧序列
+        （每帧一段 JPEG）。
+
+        ``avatar_id`` **必填** —— 数字人没有默认形象。
+
+        ``out_dir``
+            给了的话 **worker 直接把帧写进这个目录**，返回的附件是空的
+            （``video is None``）。调用方因此能在渲染**进行中**就读到帧 ——
+            首帧不用等整段渲完。这是「边渲边看」的关键。
+
+            ⚠️ 目录必须是 **worker 能写到的本机路径**（同机渲染时成立）。
+            跨机（LAN peer）时 worker 写不了这个目录 ⇒ 那一路只能走附件。
+
+        ⚠️ **超时预算用的是推理预算**（``_infer_timeout_ms`` = manifest 的
+        ``infer_timeout_s`` + 余量），**不是**控制面的 15 s —— 一次渲染
+        （171 帧 @384）要几十秒，用控制面预算会必然超时。
+
+        ⚠️ **不重试**（``idempotent=False``）：音频走 ``/dev/shm``
+        side-file，worker 读完就 unlink —— 重试时那个文件已经没了，症状是
+        worker 侧一句「'AvatarBackend' object has no attribute 'run'」，
+        比 timeout 难查得多。
+        """
+        from wdnai.attachment import AudioAttachment  # noqa: PLC0415
+
+        options = {
+            "avatar_id": avatar_id,
+            "fps": fps,
+            "stride": stride,
+            "sample_rate": sample_rate,
+            "n_channels": n_channels,
+            "sample_width": sample_width,
+        }
+        if out_dir:
+            options["out_dir"] = str(out_dir)
+        if frame_offset:
+            # 分段渲染：帧号在整个作业里连续（见 ``AvatarBackend.run_audio``）。
+            options["frame_offset"] = int(frame_offset)
+        if not tail_pad:
+            # 分段渲染：只有最后一段才补尾巴（见 ``AvatarBackend.run_audio``）。
+            options["tail_pad"] = False
+
+        reply = self.call_op(
+            "avatar_render",
+            {
+                "attachments": encode_attachments(
+                    AudioAttachment(audio, mime_type="audio/pcm"),
+                ),
+                "options": options,
+            },
+            timeout_ms=timeout_ms if timeout_ms is not None else self._infer_timeout_ms,
+            idempotent=False,
+        )
+        text = reply.get("text") or ""
+        try:
+            summary = json.loads(text) if text else {}
+        except ValueError:
+            summary = {"raw": text}
+        atts = decode_attachments_out(reply.get("attachments_out"))
+        video = next((a for a in atts if isinstance(a, VideoAttachment)), None)
+        if video is None and not out_dir:
+            raise RuntimeError(
+                "avatar_render 没有拿到帧序列（worker 回了 "
+                f"{len(atts)} 个附件，其中没有 VideoAttachment）")
+        return summary, video
 
     def stop(self) -> None:
         """Ask the worker to abandon the current generation.
@@ -1256,7 +1452,21 @@ def _read_perf(session: Any) -> Dict[str, Any]:
 
 def _handle_request(served: ServedSession, raw_payload: Any) -> Dict[str, Any]:
     payload = _unwrap_payload(raw_payload)
-    op = payload.get("op") or "respond"
+    # ⚠️ **没有 "op" 的包不是 respond** —— ``respond`` 动词永远显式带
+    # ``"op": "respond"``（见 ``LLMRPCSession.respond``）。缺 "op" 的裸包是
+    # ``{"action":"info"}`` 这种**握手/热身**包（通道重建后预热端点用）。
+    #
+    # 以前一律回退成 "respond" ⇒ worker 会拿一个**没有附件、没有 prompt**
+    # 的请求去跑推理。对 LLM 后端来说这是「白跑一次推理」；对数字人这种
+    # **没有 run()** 的后端则是直接 AttributeError，日志里只留一句
+    # 「respond raised」，非常难定位。
+    raw_op = payload.get("op")
+    if raw_op:
+        op = raw_op
+    elif payload.get("action") == _ACTION_INFO and not payload.get("prompt"):
+        op = "info"
+    else:
+        op = "respond"
 
     # ``extra_ops`` wins over the built-in dispatch, for every op name —
     # not just unknown ones. An application that already owns an op
@@ -1296,6 +1506,37 @@ def _handle_request(served: ServedSession, raw_payload: Any) -> Dict[str, Any]:
             payload.get("frames")) if isinstance(att, ImageAttachment)]
         vec = served.session.embed_video(frames, payload.get("prompt") or "")
         return {"status": "ok", "vec": np.asarray(vec).reshape(-1).tolist()}
+
+    if op == "avatar_render":
+        # 数字人（LiteAvatar）：音频 → 逐帧视频。
+        #
+        # 为什么是**独立动词**而不是 ``respond``：``respond`` 的语义是
+        # 「prompt 进、文本出」；数字人是「音频进、**帧序列**出」，产物形态
+        # 与调用约定都不同。用独立动词，调用方一眼就能看出这条 RPC 走的是
+        # 哪条路，也不会把 ``avatar_id`` 之类的参数混进 prompt。
+        #
+        # 与 ``respond`` 共用同一段会话调度（``run_prompt`` → 音频附件 →
+        # ``backend.run_audio``），所以超时 / 停止 / 错误处理的行为一致。
+        attachments = decode_attachments(payload.get("attachments"))
+        options = payload.get("options") or {}
+        try:
+            text, att_out = _run_coroutine(
+                served.session.run_prompt(
+                    payload.get("prompt") or "",
+                    attachments or None,
+                    **options,
+                ),
+                timeout_s=served._infer_timeout_s,
+            )
+        except Exception as exc:  # noqa: BLE001
+            _LOG.warning("serve[%s]: avatar_render raised %s: %s",
+                         served.service_name, type(exc).__name__, exc)
+            return {"status": "error", "error": f"{type(exc).__name__}: {exc}"}
+        reply: Dict[str, Any] = {"status": "ok", "text": text}
+        att_out_enc = encode_attachments_out(att_out)
+        if att_out_enc:
+            reply["attachments_out"] = att_out_enc
+        return reply
 
     if op == "info":
         return {
