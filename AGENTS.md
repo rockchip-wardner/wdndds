@@ -92,3 +92,41 @@ looks like a model problem instead of a transport problem.
 in the same change, and cover the round trip with a test. Unknown keys stay
 ignored on the decode side, so an older caller against a newer worker keeps
 working.
+
+## `LLMRPCSession.stop()` must not sleep when nothing is running (2026-11-28)
+
+`stop()` publishes the cancel signal **five times**, sleeping 0.25 s between
+writes, because a single write can be dropped (a brand-new `DataWriter` is not
+matched with the worker's reader yet). That is the right trade **while a
+generation is in flight** — the worker is busy decoding and the stop has to
+land.
+
+It is pure waste **when nothing is running**: the payload is `stop:` with an
+empty target and there is no turn to abandon. Callers only notice the wall
+clock — the ASR card's `POST /api/qwen3-asr/reset` took **1.30 s** on a
+completely idle board, and because that endpoint was an `async def` running on
+FastAPI's event loop, the `time.sleep` **froze the whole web service** for
+1.3 s (a concurrent `GET /api/qwen3-asr/` went from 14 ms to 1104 ms).
+
+⇒ `LLMRPCSession` now counts the dispatches in flight (`_inflight`, +1/-1 in
+`_dispatch`) and `stop()` publishes **once, without sleeping** when that count
+is zero. The single publish is kept on purpose: it still kills a generation
+that outlived its client-side timeout.
+
+⚠️ **`_inflight` is not `_active`.** `_active` only holds a `_StreamBridge`
+for **streaming** turns (the ones that pass `on_delta`) ⇒ a **non-streaming**
+turn in flight leaves it `None` ⇒ testing `_active` for "is anything running"
+misses exactly the case the check exists for.
+
+⚠️ **Count both dispatch paths.** `_dispatch` (`respond`) is not the only way
+to run a generation: `call_op` carries the **verbs** — `avatar_render`
+(audio → frames, tens of seconds) among them, and it does *not* go through
+`_dispatch`. Counting only `_dispatch` makes an in-flight `avatar_render` look
+idle ⇒ `stop()` takes the fast path ⇒ the render is not stopped, even though
+the serve side documents that "stopping behaves exactly as for `respond`".
+
+⚠️ An empty-target stop is honoured by the worker for whatever is running
+(`ServedSession.request_stop` drops a stop only when it names a *different*
+non-empty stream id) ⇒ a stop published with an empty target can abort the
+**next** turn if it lands in that turn's window. Publishing it once instead
+of five times shrinks that window from 1.25 s to ~1 ms.

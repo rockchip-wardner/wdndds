@@ -677,6 +677,17 @@ class LLMRPCSession(LLMSession):
         self._stop_topic = f"{service_name}/stop"
         self._delta_reader: Optional[TopicReader] = None
         self._active: Optional[_StreamBridge] = None
+        #: 在飞的推理轮数（``_dispatch`` 与 ``call_op`` 里 +1 / -1）⇒ 「**有
+        #: 没有东西在跑**」的**准确**判据。
+        #:
+        #: ⚠️ **不能拿 ``_active`` 当判据** —— 它只在**流式**轮次（传了
+        #:    ``on_delta``）时才有值 ⇒ **非流式**的那一轮在跑时它是 ``None``
+        #:    ⇒ 拿它判「空闲」会漏掉正在跑的非流式推理。
+        #:
+        #: ⚠️ **两条路都要算** —— ``_dispatch``（``respond``）**和**
+        #:    ``call_op``（``avatar_render`` 等**动词**）⇒ 只算一条就会在
+        #:    另一条上误判成「空闲」⇒ ``stop()`` 走快路径 ⇒ **停不掉**。
+        self._inflight = 0
 
     # ------------------------------------------------------------------ #
     # Transport seam
@@ -710,6 +721,10 @@ class LLMRPCSession(LLMSession):
             "options": dict(overrides),
             "stream_id": stream_id or None,
         }
+        # ⚠️ **在飞计数 +1**（2026-11-28 加）—— 「有没有东西在跑」的准确
+        #:    判据（见 ``__init__`` 里 ``_inflight`` 的说明）⇒ ``stop()``
+        #:    据此决定要不要付那 1.25 s 的重发 + sleep。
+        self._inflight += 1
         try:
             loop = asyncio.get_running_loop()
             # ⚠️ **先把上一轮的性能表清掉**（2026-11-17 加）。
@@ -736,6 +751,9 @@ class LLMRPCSession(LLMSession):
                 # delivered before respond() returns.
                 bridge.done.wait(_STREAM_END_TIMEOUT_S)
                 self._active = None
+            # ⚠️ **在飞计数 -1**（2026-11-28 加）—— 放在**最后** ⇒ 这一轮
+            #:    真正结束（reply 到了、delta 也收完了）才算「不在飞」。
+            self._inflight -= 1
 
     def _on_delta_sample(self, raw: bytes) -> None:
         """Topic callback (cshim daemon thread) → whichever call is active.
@@ -945,10 +963,20 @@ class LLMRPCSession(LLMSession):
         budget = timeout_ms
         if budget is None:
             budget = self._timeout_ms
-        if idempotent:
-            reply = self._call_resilient(body, budget)
-        else:
-            reply = self._call_once(body, budget)
+        # ⚠️ **在飞计数 +1**（2026-11-28 加）—— ``call_op`` 是**动词**那条
+        #    路（``respond`` 之外的），**不经过** ``_dispatch`` ⇒ 不在这里
+        #    算的话，``avatar_render``（数字人：一次渲染几十秒）跑着的时候
+        #    计数还是 0 ⇒ ``stop()`` 会走「只发一次」的快路径 ⇒ **停不掉**
+        #    （serve 侧那段的注释明说「与 respond 共用同一段会话调度 ⇒ 停止
+        #    行为一致」⇒ 必须可靠送达）。
+        self._inflight += 1
+        try:
+            if idempotent:
+                reply = self._call_resilient(body, budget)
+            else:
+                reply = self._call_once(body, budget)
+        finally:
+            self._inflight -= 1
         if not reply.get("ok"):
             raise RuntimeError(
                 f"LLMRPCSession[{self.service_name}] {op} transport error: "
@@ -1055,16 +1083,30 @@ class LLMRPCSession(LLMSession):
         outlive their turn: a stop naming a different turn is dropped
         instead of aborting whatever is running by then (which surfaced as
         "generation stopped" on the *next* question).
+
+        ⚠️⚠️ **没有在跑的轮次 ⇒ 不付那 1.25 s**（2026-11-28 加）——
+        「重发 5 次 + 每次 sleep 0.25 s」是为了防「单次写被丢」⇒ 有东西在跑
+        时**必须**留。但**空闲**时那个 stop 本来就是空转（worker 那边没有在跑
+        的轮次）⇒ 再加上调用方往往**同步**调它（ASR 卡的 ``POST /reset`` 就
+        跑在 **FastAPI 的事件循环线程**上）⇒ 实测**整个 Web 服务被冻 1.3 s**
+        （并发的 GET 从 14 ms 变成 1.1 s）。
+
+        ⇒ 空闲时**只发一次、不 sleep**：保住了「顺手杀掉上一轮超时残留」的
+        能力，同时把「误伤下一轮」的窗口从 1.25 s 缩到 ~1 ms。
         """
         target = self._active.stream_id if self._active is not None else ""
         payload = f"stop:{target}".encode("utf-8")
+        busy = self._inflight > 0
+        retries = _STOP_PUBLISH_RETRIES if busy else 1
+        interval = _STOP_PUBLISH_INTERVAL_S if busy else 0.0
         try:
             writer = create_topic_writer(
                 self._side_hub, self._stop_topic, qos_kind="reliable")
             try:
-                for _ in range(_STOP_PUBLISH_RETRIES):
+                for _ in range(retries):
                     writer.write(payload)
-                    time.sleep(_STOP_PUBLISH_INTERVAL_S)
+                    if interval:
+                        time.sleep(interval)
             finally:
                 writer.close()
         except Exception as exc:  # noqa: BLE001
