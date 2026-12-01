@@ -994,7 +994,7 @@ class LLMRPCSession(LLMSession):
         *,
         avatar_id: str,
         fps: int = 30,
-        stride: int = 1,
+        stride: float = 1.0,
         sample_rate: int = 16000,
         n_channels: int = 1,
         sample_width: int = 2,
@@ -1011,6 +1011,11 @@ class LLMRPCSession(LLMSession):
         （每帧一段 JPEG）。
 
         ``avatar_id`` **必填** —— 数字人没有默认形象。
+
+        ``stride``
+            抽帧步长 = **源帧率 / 输出帧率**（源 = 30 fps）。默认 1（30 fps
+            输出）。**可以是小数**：``1.25`` ⇒ 24 fps（分数抽帧），
+            ``2`` ⇒ 15 fps。
 
         ``out_dir``
             给了的话 **worker 直接把帧写进这个目录**，返回的附件是空的
