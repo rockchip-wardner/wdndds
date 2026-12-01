@@ -1001,6 +1001,7 @@ class LLMRPCSession(LLMSession):
         out_dir: Optional[str] = None,
         frame_offset: int = 0,
         tail_pad: bool = True,
+        release_after: bool = False,
         timeout_ms: Optional[int] = None,
     ):
         """数字人：音频 → 逐帧视频。
@@ -1046,6 +1047,12 @@ class LLMRPCSession(LLMSession):
         if not tail_pad:
             # 分段渲染：只有最后一段才补尾巴（见 ``AvatarBackend.run_audio``）。
             options["tail_pad"] = False
+        if release_after:
+            # ⚠️ **作业结束就释放渲染器** —— 嵌入式设备内存很贵，一个渲染器
+            # 要占 1.5 GB（latent + 背景帧）+ 3 个 NPU 上下文。宿主在**最后
+            #: 一段**传这个 ⇒ 作业之间不常驻；段与段之间**不**释放（同一
+            #: 作业要复用同一个渲染器，重建一次 2.7 s）。
+            options["release_after"] = True
 
         reply = self.call_op(
             "avatar_render",
@@ -1070,6 +1077,38 @@ class LLMRPCSession(LLMSession):
                 "avatar_render 没有拿到帧序列（worker 回了 "
                 f"{len(atts)} 个附件，其中没有 VideoAttachment）")
         return summary, video
+
+    def release_avatar(self, timeout_ms: Optional[int] = None) -> Dict[str, Any]:
+        """把 worker 里缓存的**渲染器素材**丢掉（作业收尾时调用）。
+
+        嵌入式设备内存很贵 —— 一个渲染器要占 **1.6 GB**（latent 885 MB +
+        背景帧 649 MB + 参考图 66 MB）⇒ 作业之间不该常驻。
+
+        * 作业**正常结束** ⇒ 宿主在最后一段传 ``release_after=True``，
+          worker 里就地释放，不用多走一次 RPC；
+        * 作业**异常收尾**（用户按停 / TTS 失败 / RPC 超时）⇒ 那一段没有
+          那个标志，渲染器留在缓存里 ⇒ 宿主在收尾时显式调这个把它清掉。
+
+        NPU 上下文**不丢**（还回池子）⇒ 下次作业还能省 ~1.6 s 的
+        ``rknn_init``。
+
+        返回 ``{"released": n}``（释放了几个渲染器）；失败时抛异常。
+        """
+        reply = self.call_op(
+            "avatar_release",
+            {},
+            timeout_ms=timeout_ms if timeout_ms is not None else self._timeout_ms,
+            idempotent=True,
+        )
+        if reply.get("status") == "error":
+            raise RuntimeError(
+                "LLMRPCSession[{}] avatar_release worker error: {}".format(
+                    self.service_name, reply.get("error", "unknown")))
+        text = reply.get("text") or ""
+        try:
+            return json.loads(text) if text else {}
+        except ValueError:
+            return {"raw": text}
 
     def stop(self) -> None:
         """Ask the worker to abandon the current generation.
@@ -1579,6 +1618,30 @@ def _handle_request(served: ServedSession, raw_payload: Any) -> Dict[str, Any]:
         if att_out_enc:
             reply["attachments_out"] = att_out_enc
         return reply
+
+    if op == "avatar_release":
+        # 数字人：把 worker 里缓存的渲染器**素材**丢掉。
+        #
+        # 为什么需要这个动词：作业**正常结束**时宿主在最后一段传
+        # ``release_after=True``，渲染器在 worker 里就地释放；但**异常收尾**
+        # （用户按停 / TTS 失败 / RPC 超时）时那一段没有这个标志 ⇒ 渲染器
+        # 留在缓存里，**1.6 GB 的素材**（latent + 背景帧 + 参考图）一直占着。
+        # 嵌入式设备内存很贵 ⇒ 宿主在作业收尾时显式调一下。
+        #
+        # NPU 上下文**不丢**（还回池子）⇒ 下次作业还能省 ~1.6 s 的
+        # ``rknn_init``。
+        backend = getattr(served.session, "_backend", None)
+        release = getattr(backend, "release", None)
+        if release is None:
+            return {"status": "error",
+                    "error": "该模型不支持 avatar_release"}
+        try:
+            info = release()
+        except Exception as exc:  # noqa: BLE001
+            _LOG.warning("serve[%s]: avatar_release raised %s: %s",
+                         served.service_name, type(exc).__name__, exc)
+            return {"status": "error", "error": f"{type(exc).__name__}: {exc}"}
+        return {"status": "ok", "text": json.dumps(info or {}, ensure_ascii=False)}
 
     if op == "info":
         return {
